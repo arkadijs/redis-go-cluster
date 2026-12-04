@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,15 +27,25 @@ import (
 
 // Options is used to initialize a new redis cluster.
 type Options struct {
-	StartNodes []string // Startup nodes
+	StartNodes []string // Startup nodes; also the fallback to rediscover the cluster when every known node is gone
 
 	ConnTimeout  time.Duration // Connection timeout
-	ReadTimeout  time.Duration // Read timeout
+	ReadTimeout  time.Duration // Read timeout (idle timeout between reads of a reply)
 	WriteTimeout time.Duration // Write timeout
 
 	KeepAlive int           // Maximum keep alive connecion in each node
 	AliveTime time.Duration // Keep alive timeout
 }
+
+const (
+	kClusterSlots = 16384
+
+	// maxRedirects bounds MOVED/ASK chasing for a single command.
+	maxRedirects = 5
+	// minUpdateInterval spaces topology refreshes triggered by errors, so a failing node or a MOVED storm
+	// cannot turn into a storm of CLUSTER SLOTS.
+	minUpdateInterval = time.Second
+)
 
 // Cluster is a redis client that manage connections to redis nodes,
 // cache and update cluster info, and execute all kinds of commands.
@@ -42,6 +53,7 @@ type Options struct {
 type Cluster struct {
 	slots [kClusterSlots]*redisNode
 	nodes map[string]*redisNode
+	seeds []string
 
 	connTimeout  time.Duration
 	readTimeout  time.Duration
@@ -55,7 +67,11 @@ type Cluster struct {
 
 	rwLock sync.RWMutex
 
+	// refreshMu serialises topology refreshes
+	refreshMu sync.Mutex
+
 	closed bool
+	done   chan struct{}
 }
 
 type updateMesg struct {
@@ -67,51 +83,50 @@ type updateMesg struct {
 func NewCluster(options *Options) (*Cluster, error) {
 	cluster := &Cluster{
 		nodes:        make(map[string]*redisNode),
+		seeds:        append([]string(nil), options.StartNodes...),
 		connTimeout:  options.ConnTimeout,
 		readTimeout:  options.ReadTimeout,
 		writeTimeout: options.WriteTimeout,
 		keepAlive:    options.KeepAlive,
 		aliveTime:    options.AliveTime,
-		updateList:   make(chan updateMesg),
+		updateList:   make(chan updateMesg, 1),
+		done:         make(chan struct{}),
 	}
 
-	for i := range options.StartNodes {
-		node := &redisNode{
-			address:      options.StartNodes[i],
-			connTimeout:  options.ConnTimeout,
-			readTimeout:  options.ReadTimeout,
-			writeTimeout: options.WriteTimeout,
-			keepAlive:    options.KeepAlive,
-			aliveTime:    options.AliveTime,
-		}
-
-		err := cluster.update(node)
-
-		// the seed node is not part of the cluster's node set: do not leave its pooled connection behind
-		node.shutdown()
-
-		if err != nil {
-			continue
-		}
-
-		go cluster.handleUpdate()
-
-		return cluster, nil
+	if err := cluster.refresh(nil); err != nil {
+		return nil, fmt.Errorf("NewCluster: no valid node in %v: %v", options.StartNodes, err)
 	}
 
-	return nil, fmt.Errorf("NewCluster: no valid node in %v", options.StartNodes)
+	go cluster.handleUpdate()
+
+	return cluster, nil
+}
+
+func (cluster *Cluster) newNode(addr string) *redisNode {
+	return &redisNode{
+		address:      addr,
+		connTimeout:  cluster.connTimeout,
+		readTimeout:  cluster.readTimeout,
+		writeTimeout: cluster.writeTimeout,
+		keepAlive:    cluster.keepAlive,
+		aliveTime:    cluster.aliveTime,
+	}
 }
 
 // Do excute a redis command with random number arguments. First argument will
 // be used as key to hash to a slot, so it only supports a subset of redis
 // commands.
-// /
+//
 // SUPPORTED: most commands of keys, strings, lists, sets, sorted sets, hashes.
 // NOT SUPPORTED: scripts, transactions, clusters.
 //
 // Particularly, MSET/MSETNX/MGET are supported using result aggregation.
 // To MSET/MSETNX, there's no atomicity gurantee that given keys are set at once.
 // It's possible that some keys are set, while others not.
+//
+// A command that failed after it may have been sent (read timeout, connection reset) is NOT retried, as that
+// could execute it twice. MOVED and ASK redirects are followed (up to a limit), and a command whose node
+// cannot be connected to is retried on another node.
 //
 // See README.md for more details.
 // See full redis command list: http://www.redis.io/commands
@@ -120,173 +135,235 @@ func (cluster *Cluster) Do(cmd string, args ...interface{}) (interface{}, error)
 		return nil, fmt.Errorf("Do: no key found in args")
 	}
 
-	if cmd == "MSET" || cmd == "MSETNX" {
+	switch strings.ToUpper(cmd) {
+	case "MSET", "MSETNX":
 		return cluster.multiSet(cmd, args...)
-	}
-
-	if cmd == "MGET" {
+	case "MGET":
 		return cluster.multiGet(cmd, args...)
 	}
 
+	return cluster.doKeyed(cmd, args...)
+}
+
+// doKeyed runs a command whose first argument is the key of a single slot.
+func (cluster *Cluster) doKeyed(cmd string, args ...interface{}) (interface{}, error) {
 	node, err := cluster.getNodeByKey(args[0])
 	if err != nil {
 		return nil, fmt.Errorf("Do: %v", err)
 	}
 
 	reply, err := node.do(cmd, args...)
-	if err != nil {
-		return nil, fmt.Errorf("Do: %v", err)
-	}
 
-	resp := checkReply(reply)
-
-	switch resp {
-	case kRespOK, kRespError:
-		return reply, nil
-	case kRespMove:
-		return cluster.handleMove(node, reply.(redisError).Error(), cmd, args)
-	case kRespAsk:
-		return cluster.handleAsk(node, reply.(redisError).Error(), cmd, args)
-	case kRespConnTimeout:
-		return cluster.handleConnTimeout(node, cmd, args)
-	}
-
-	panic("unreachable")
+	return cluster.followUp(node, reply, err, cmd, args)
 }
 
-// Close cluster connection, any subsequent method call will fail.
+// followUp interprets the first reply of a command: it follows redirects, retries on another node when the
+// node was unreachable, and asks for a topology refresh when the reply says the topology changed.
+func (cluster *Cluster) followUp(
+	node *redisNode, reply interface{}, err error, cmd string, args []interface{},
+) (interface{}, error) {
+	for redirects := 0; ; redirects++ {
+		if err != nil {
+			// the command may or may not have been executed: report it, but the node is suspect
+			cluster.inform(node)
+
+			return nil, fmt.Errorf("Do: %v", err)
+		}
+
+		switch checkReply(reply) {
+		case kRespOK:
+			return reply, nil
+		case kRespError:
+			if isStaleTopologyError(reply) {
+				cluster.inform(node)
+			}
+
+			return reply, nil
+		case kRespConnTimeout:
+			if redirects >= maxRedirects {
+				return nil, fmt.Errorf("Do: too many redirects")
+			}
+
+			node, reply, err = cluster.retryElsewhere(node, cmd, args)
+			if node == nil {
+				return reply, err
+			}
+		case kRespMove, kRespAsk:
+			if redirects >= maxRedirects {
+				return nil, fmt.Errorf("Do: too many redirects, last: %v", reply)
+			}
+
+			msg := reply.(redisError).Error()
+			isMove := checkReply(reply) == kRespMove
+
+			target, terr := redirectTarget(msg)
+			if terr != nil {
+				return nil, fmt.Errorf("Do: %v", terr)
+			}
+
+			if isMove {
+				// cluster has changed, inform update routine
+				cluster.inform(node)
+			}
+
+			newNode, nerr := cluster.nodeForRedirect(target)
+			if nerr != nil {
+				return nil, fmt.Errorf("Do: %v", nerr)
+			}
+
+			if isMove {
+				reply, err = newNode.do(cmd, args...)
+			} else {
+				reply, err = cluster.askDo(newNode, cmd, args)
+			}
+
+			node = newNode
+		default:
+			return reply, nil
+		}
+	}
+}
+
+// redirectTarget extracts the address from "MOVED <slot> <addr>" / "ASK <slot> <addr>".
+func redirectTarget(msg string) (string, error) {
+	fields := strings.Split(msg, " ")
+	if len(fields) != 3 {
+		return "", fmt.Errorf("invalid redirect \"%s\"", msg)
+	}
+
+	return fields[2], nil
+}
+
+// nodeForRedirect finds the node a redirect points to. A node that is new to us (failover, scale-out) is
+// learned by refreshing the topology once.
+func (cluster *Cluster) nodeForRedirect(addr string) (*redisNode, error) {
+	node, err := cluster.getNodeByAddr(addr)
+	if err == nil {
+		return node, nil
+	}
+
+	if refreshErr := cluster.refreshIfStale(minUpdateInterval / 4); refreshErr != nil {
+		return nil, fmt.Errorf("redirect to unknown node %s, topology refresh failed: %v", addr, refreshErr)
+	}
+
+	return cluster.getNodeByAddr(addr)
+}
+
+// Close cluster connection, any subsequent method call will fail. It is safe to call it more than once.
 func (cluster *Cluster) Close() {
 	cluster.rwLock.Lock()
 	defer cluster.rwLock.Unlock()
+
+	if cluster.closed {
+		return
+	}
+
+	cluster.closed = true
+	close(cluster.done)
 
 	for addr, node := range cluster.nodes {
 		node.shutdown()
 		delete(cluster.nodes, addr)
 	}
-
-	cluster.closed = true
 }
 
-func (cluster *Cluster) handleMove(node *redisNode, replyMsg, cmd string, args []interface{}) (interface{}, error) {
-	fields := strings.Split(replyMsg, " ")
-	if len(fields) != 3 {
-		return nil, fmt.Errorf("handleMove: invalid response \"%s\"", replyMsg)
-	}
-
-	// cluster has changed, inform update routine
-	cluster.inform(node)
-
-	newNode, err := cluster.getNodeByAddr(fields[2])
+// askDo sends the command to the node the slot is being migrated to, preceded by ASKING.
+func (cluster *Cluster) askDo(node *redisNode, cmd string, args []interface{}) (interface{}, error) {
+	conn, err := node.getConn()
 	if err != nil {
-		return nil, fmt.Errorf("handleMove: %v", err)
+		return nil, fmt.Errorf("askDo: %v", err)
 	}
 
-	return newNode.do(cmd, args...)
-}
-
-func (cluster *Cluster) handleAsk(node *redisNode, replyMsg, cmd string, args []interface{}) (interface{}, error) {
-	fields := strings.Split(replyMsg, " ")
-	if len(fields) != 3 {
-		return nil, fmt.Errorf("handleAsk: invalid response \"%s\"", replyMsg)
+	if err = conn.send("ASKING"); err == nil {
+		err = conn.send(cmd, args...)
 	}
 
-	newNode, err := cluster.getNodeByAddr(fields[2])
-	if err != nil {
-		return nil, fmt.Errorf("handleAsk: %v", err)
+	if err == nil {
+		err = conn.flush()
 	}
 
-	conn, err := newNode.getConn()
-	if err != nil {
-		return nil, fmt.Errorf("handleAsk: %v", err)
-	}
-
-	conn.send("ASKING")
-	conn.send(cmd, args...)
-
-	err = conn.flush()
 	if err != nil {
 		conn.shutdown()
-		return nil, fmt.Errorf("handleAsk: %v", err)
+
+		return nil, fmt.Errorf("askDo: %v", err)
 	}
 
 	re, err := String(conn.receive())
 	if err != nil || re != "OK" {
 		conn.shutdown()
-		return nil, fmt.Errorf("handleAsk: %v", err)
+
+		return nil, fmt.Errorf("askDo: ASKING failed: %v %v", re, err)
 	}
 
 	reply, err := conn.receive()
 	if err != nil {
 		conn.shutdown()
-		return nil, fmt.Errorf("handleAsk: %v", err)
+
+		return nil, fmt.Errorf("askDo: %v", err)
 	}
 
-	newNode.releaseConn(conn)
+	node.releaseConn(conn)
 
 	return reply, nil
 }
 
-func (cluster *Cluster) handleConnTimeout(node *redisNode, cmd string, args []interface{}) (interface{}, error) {
-	var randomNode *redisNode
-
-	// choose a random node other than previous one
+// otherNode returns a node other than the given one, or nil if there is none.
+func (cluster *Cluster) otherNode(node *redisNode) *redisNode {
 	cluster.rwLock.RLock()
-	for _, randomNode = range cluster.nodes {
-		if randomNode.address != node.address {
-			break
+	defer cluster.rwLock.RUnlock()
+
+	for _, other := range cluster.nodes {
+		if other.address != node.address {
+			return other
 		}
 	}
-	cluster.rwLock.RUnlock()
 
-	reply, err := randomNode.do(cmd, args...)
+	return nil
+}
+
+// retryElsewhere handles a node we could not connect to (the command was never sent, so it is safe to try
+// again): the topology is probably stale, so ask for a refresh and try the command on another node, which
+// either owns the slot now or redirects us to the node that does.
+func (cluster *Cluster) retryElsewhere(
+	node *redisNode, cmd string, args []interface{},
+) (*redisNode, interface{}, error) {
+	cluster.inform(node)
+
+	other := cluster.otherNode(node)
+	if other == nil {
+		return nil, nil, fmt.Errorf("Do: cannot connect to %s", node.address)
+	}
+
+	reply, err := other.do(cmd, args...)
 	if err != nil {
-		return nil, fmt.Errorf("handleConnTimeout: %v", err)
+		return nil, nil, fmt.Errorf("Do: %v", err)
 	}
 
 	if _, ok := reply.(redisError); !ok {
-		// we happen to choose the right node, which means
-		// that cluster has changed, so inform update routine.
-		cluster.inform(randomNode)
-		return reply, nil
+		// we happen to choose the right node, which means that cluster has changed
+		return other, reply, nil
 	}
 
-	// ignore replies other than MOVED
 	errMsg := reply.(redisError).Error()
-	if len(errMsg) < 5 || string(errMsg[:5]) != "MOVED" {
-		return nil, errors.New(errMsg)
+
+	if checkReply(reply) == kRespMove {
+		// When MOVED points back to the unreachable node it is just a connection problem. Otherwise a new
+		// master has taken over the slot: follow the redirect.
+		if target, terr := redirectTarget(errMsg); terr == nil && target == node.address {
+			return nil, nil, fmt.Errorf("Do: cannot connect to %s", node.address)
+		}
+
+		return other, reply, nil
 	}
 
-	// When MOVED received, we check wether move adress equal to
-	// previous one. If equal, then it's just an connection timeout
-	// error, return error and carry on. If not, then the master may
-	// down or unreachable, a new master has served the slot, request
-	// new master and update cluster info.
-	//
-	// TODO: At worst case, it will request redis 3 times on a single
-	// command, will this be a problem?
-	fields := strings.Split(errMsg, " ")
-	if len(fields) != 3 {
-		return nil, fmt.Errorf("handleConnTimeout: invalid response \"%s\"", errMsg)
+	if checkReply(reply) == kRespAsk {
+		return other, reply, nil
 	}
 
-	if fields[2] == node.address {
-		return nil, fmt.Errorf("handleConnTimeout: %s connection timeout", node.address)
-	}
-
-	// cluster change, inform back routine to update
-	cluster.inform(randomNode)
-
-	newNode, err := cluster.getNodeByAddr(fields[2])
-	if err != nil {
-		return nil, fmt.Errorf("handleConnTimeout: %v", err)
-	}
-
-	return newNode.do(cmd, args...)
+	return nil, nil, errors.New(errMsg)
 }
 
 const (
-	kClusterSlots = 16384
-
 	kRespOK          = 0
 	kRespMove        = 1
 	kRespAsk         = 2
@@ -316,102 +393,150 @@ func checkReply(reply interface{}) int {
 	return kRespError
 }
 
-func (cluster *Cluster) update(node *redisNode) error {
-	info, err := Values(node.do("CLUSTER", "SLOTS"))
-	if err != nil {
-		return err
-	}
+// isStaleTopologyError reports error replies that mean the node we talked to is no longer the master of the
+// slot (a demoted master answers writes with READONLY).
+func isStaleTopologyError(reply interface{}) bool {
+	e, ok := reply.(redisError)
 
-	errFormat := fmt.Errorf("update: %s invalid response", node.address)
+	return ok && strings.HasPrefix(string(e), "READONLY")
+}
 
-	var nslots int
-	slots := make(map[string][]uint16)
+// slotRange is an inclusive range of hash slots.
+type slotRange struct{ start, end uint16 }
+
+// parseSlots parses a CLUSTER SLOTS reply into the master address and the slot ranges it serves. The reply
+// shape differs between versions and settings: Redis 7 / Valkey add a metadata element to every node entry,
+// and the endpoint of a node can be an IP, a hostname, "?" or NULL (cluster-preferred-endpoint-type); in the
+// last two cases the address we asked is the one to use. Replica entries are ignored.
+func parseSlots(info []interface{}, queried string) (map[string][]slotRange, error) {
+	queriedHost, _, _ := net.SplitHostPort(queried)
+
+	var covered [kClusterSlots]bool
+
+	nslots := 0
+	slots := make(map[string][]slotRange)
 
 	for _, i := range info {
-		m, err := Values(i, err)
+		m, err := Values(i, nil)
 		if err != nil || len(m) < 3 {
-			return errFormat
+			return nil, errors.New("invalid CLUSTER SLOTS entry")
 		}
 
-		start, err := Int(m[0], err)
+		start, err := Int(m[0], nil)
 		if err != nil {
-			return errFormat
+			return nil, errors.New("invalid CLUSTER SLOTS slot range")
 		}
 
-		end, err := Int(m[1], err)
+		end, err := Int(m[1], nil)
 		if err != nil {
-			return errFormat
+			return nil, errors.New("invalid CLUSTER SLOTS slot range")
 		}
 
-		t, err := Values(m[2], err)
-		if err != nil || len(t) < 2 {
-			return errFormat
+		if start < 0 || end < start || end >= kClusterSlots {
+			return nil, fmt.Errorf("CLUSTER SLOTS range %d-%d is invalid", start, end)
 		}
 
-		var ip string
-		var port int
-
-		_, err = Scan(t, &ip, &port)
-		if err != nil {
-			return errFormat
+		node, err := Values(m[2], nil)
+		if err != nil || len(node) < 2 {
+			return nil, errors.New("invalid CLUSTER SLOTS node entry")
 		}
-		addr := fmt.Sprintf("%s:%d", ip, port)
 
-		slot, ok := slots[addr]
-		if !ok {
-			slot = make([]uint16, 0, 2)
+		var host string
+
+		switch h := node[0].(type) {
+		case []byte:
+			host = string(h)
+		case string:
+			host = h
+		case nil:
+		default:
+			return nil, errors.New("invalid CLUSTER SLOTS node endpoint")
+		}
+
+		if host == "" || host == "?" {
+			host = queriedHost
+		}
+
+		port, err := Int(node[1], nil)
+		if err != nil || port <= 0 || port > 65535 {
+			return nil, errors.New("invalid CLUSTER SLOTS node port")
+		}
+
+		for s := start; s <= end; s++ {
+			if covered[s] {
+				return nil, fmt.Errorf("CLUSTER SLOTS assigns slot %d twice", s)
+			}
+
+			covered[s] = true
 		}
 
 		nslots += end - start + 1
-
-		slot = append(slot, uint16(start))
-		slot = append(slot, uint16(end))
-
-		slots[addr] = slot
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		slots[addr] = append(slots[addr], slotRange{uint16(start), uint16(end)})
 	}
 
 	// TODO: Is full coverage really needed?
 	if nslots != kClusterSlots {
-		return fmt.Errorf("update: %s slots not full covered", node.address)
+		return nil, fmt.Errorf("slots not full covered (%d of %d)", nslots, kClusterSlots)
+	}
+
+	return slots, nil
+}
+
+func (cluster *Cluster) update(node *redisNode) error {
+	reply, err := node.do("CLUSTER", "SLOTS")
+	if err != nil {
+		return fmt.Errorf("update: %s: %v", node.address, err)
+	}
+
+	if e, ok := reply.(redisError); ok {
+		if checkReply(reply) == kRespConnTimeout {
+			return fmt.Errorf("update: cannot connect to %s", node.address)
+		}
+
+		return fmt.Errorf("update: %s: %s (is cluster mode enabled?)", node.address, string(e))
+	}
+
+	info, err := Values(reply, nil)
+	if err != nil {
+		return fmt.Errorf("update: %s: %v", node.address, err)
+	}
+
+	slots, err := parseSlots(info, node.address)
+	if err != nil {
+		return fmt.Errorf("update: %s: %v", node.address, err)
 	}
 
 	cluster.rwLock.Lock()
 	defer cluster.rwLock.Unlock()
 
+	if cluster.closed {
+		return errors.New("update: cluster has been closed")
+	}
+
 	t := time.Now()
 	cluster.updateTime = t
 
-	for addr, slot := range slots {
-		node, ok := cluster.nodes[addr]
+	for addr, ranges := range slots {
+		n, ok := cluster.nodes[addr]
 		if !ok {
-			node = &redisNode{
-				address:      addr,
-				connTimeout:  cluster.connTimeout,
-				readTimeout:  cluster.readTimeout,
-				writeTimeout: cluster.writeTimeout,
-				keepAlive:    cluster.keepAlive,
-				aliveTime:    cluster.aliveTime,
+			n = cluster.newNode(addr)
+		}
+
+		for _, r := range ranges {
+			for j := int(r.start); j <= int(r.end); j++ {
+				cluster.slots[j] = n
 			}
 		}
 
-		n := len(slot)
-		for i := 0; i < n-1; i += 2 {
-			start := slot[i]
-			end := slot[i+1]
-
-			for j := start; j <= end; j++ {
-				cluster.slots[j] = node
-			}
-		}
-
-		node.updateTime = t
-		cluster.nodes[addr] = node
+		n.updateTime = t
+		cluster.nodes[addr] = n
 	}
 
 	// shrink
-	for addr, node := range cluster.nodes {
-		if node.updateTime != t {
-			node.shutdown()
+	for addr, n := range cluster.nodes {
+		if n.updateTime != t {
+			n.shutdown()
 
 			delete(cluster.nodes, addr)
 		}
@@ -420,19 +545,104 @@ func (cluster *Cluster) update(node *redisNode) error {
 	return nil
 }
 
+// refresh reloads the topology, asking the preferred node first, then every other known node, and finally the
+// start nodes: when a master is replaced its address may be new, and the start nodes (typically a DNS name
+// that follows the cluster) are the way back in.
+func (cluster *Cluster) refresh(prefer *redisNode) error {
+	cluster.refreshMu.Lock()
+	defer cluster.refreshMu.Unlock()
+
+	tried := map[string]bool{}
+
+	var lastErr error
+
+	candidates := make([]*redisNode, 0, 4)
+	if prefer != nil {
+		candidates = append(candidates, prefer)
+	}
+
+	cluster.rwLock.RLock()
+	for _, n := range cluster.nodes {
+		if n != prefer {
+			candidates = append(candidates, n)
+		}
+	}
+	cluster.rwLock.RUnlock()
+
+	for _, n := range candidates {
+		tried[n.address] = true
+
+		if lastErr = cluster.update(n); lastErr == nil {
+			return nil
+		}
+	}
+
+	for _, addr := range cluster.seeds {
+		if tried[addr] {
+			continue
+		}
+
+		n := cluster.newNode(addr)
+		lastErr = cluster.update(n)
+
+		// the seed node is not part of the cluster's node set: do not leave its pooled connection behind
+		n.shutdown()
+
+		if lastErr == nil {
+			return nil
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = errors.New("no nodes to ask")
+	}
+
+	return lastErr
+}
+
+// refreshIfStale refreshes unless the topology was refreshed less than maxAge ago.
+func (cluster *Cluster) refreshIfStale(maxAge time.Duration) error {
+	cluster.rwLock.RLock()
+	fresh := time.Since(cluster.updateTime) < maxAge
+	cluster.rwLock.RUnlock()
+
+	if fresh {
+		return nil
+	}
+
+	return cluster.refresh(nil)
+}
+
 func (cluster *Cluster) handleUpdate() {
 	for {
-		msg := <-cluster.updateList
+		var msg updateMesg
 
-		// TODO: control update frequency by updateTime and movedTime?
+		select {
+		case <-cluster.done:
+			return
+		case msg = <-cluster.updateList:
+		}
 
-		err := cluster.update(msg.node)
-		if err != nil {
+		// space refreshes out: whatever else is reported meanwhile is covered by this one
+		cluster.rwLock.RLock()
+		wait := minUpdateInterval - time.Since(cluster.updateTime)
+		cluster.rwLock.RUnlock()
+
+		if wait > 0 {
+			select {
+			case <-cluster.done:
+				return
+			case <-time.After(wait):
+			}
+		}
+
+		if err := cluster.refresh(msg.node); err != nil {
 			log.Printf("handleUpdate: %v\n", err)
 		}
 	}
 }
 
+// inform asks the update routine to refresh the topology; it never blocks.
 func (cluster *Cluster) inform(node *redisNode) {
 	mesg := updateMesg{
 		node:      node,
@@ -443,7 +653,7 @@ func (cluster *Cluster) inform(node *redisNode) {
 	case cluster.updateList <- mesg:
 		// Push update message, no more to do.
 	default:
-		// Update channel full, just carry on.
+		// A refresh is already requested, just carry on.
 	}
 }
 
@@ -466,7 +676,7 @@ func (cluster *Cluster) getNodeByAddr(addr string) (*redisNode, error) {
 func (cluster *Cluster) getNodeByKey(arg interface{}) (*redisNode, error) {
 	key, err := key(arg)
 	if err != nil {
-		return nil, fmt.Errorf("getNodeByKey: invalid key %v", key)
+		return nil, fmt.Errorf("getNodeByKey: invalid key %v", arg)
 	}
 
 	slot := hash(key)
@@ -526,8 +736,4 @@ func hash(key string) uint16 {
 	}
 
 	return crc16(key[s+1:e]) & (kClusterSlots - 1)
-}
-
-func init() {
-	log.SetFlags(log.LstdFlags | log.Lshortfile)
 }
