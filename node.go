@@ -90,52 +90,83 @@ type redisNode struct {
 }
 
 func (node *redisNode) getConn() (*redisConn, error) {
-	node.mutex.Lock()
+	for {
+		node.mutex.Lock()
 
-	if node.closed {
-		node.mutex.Unlock()
-		return nil, fmt.Errorf("getConn: connection has been closed")
-	}
+		if node.closed {
+			node.mutex.Unlock()
 
-	// remove stale connections
-	if node.connTimeout > 0 {
-		for {
-			elem := node.conns.Back()
-			if elem == nil {
-				break
-			}
-			conn := elem.Value.(*redisConn)
-			if conn.t.Add(node.aliveTime).After(time.Now()) {
-				break
-			}
-			node.conns.Remove(elem)
+			return nil, fmt.Errorf("getConn: connection has been closed")
 		}
-	}
 
-	if node.conns.Len() <= 0 {
+		node.evictStaleLocked()
+
+		// most recently used first: the idle tail then ages out and gets closed instead of being kept alive
+		// forever by round-robin reuse
+		elem := node.conns.Front()
+		if elem == nil {
+			node.mutex.Unlock()
+
+			break
+		}
+
+		node.conns.Remove(elem)
 		node.mutex.Unlock()
 
-		c, err := net.DialTimeout("tcp", node.address, node.connTimeout)
-		if err != nil {
-			return nil, err
+		conn := elem.Value.(*redisConn)
+		if conn.healthy() {
+			return conn, nil
 		}
 
-		conn := &redisConn{
-			c:            c,
-			br:           bufio.NewReader(&idleReader{c: c, timeout: node.readTimeout}),
-			bw:           bufio.NewWriter(c),
-			readTimeout:  node.readTimeout,
-			writeTimeout: node.writeTimeout,
-		}
-
-		return conn, nil
+		// the peer closed it (idle timeout, restart, failover): do not hand a dead connection to a caller
+		conn.shutdown()
 	}
 
-	elem := node.conns.Back()
-	node.conns.Remove(elem)
-	node.mutex.Unlock()
+	return node.dial()
+}
 
-	return elem.Value.(*redisConn), nil
+func (node *redisNode) dial() (*redisConn, error) {
+	c, err := net.DialTimeout("tcp", node.address, node.connTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	return &redisConn{
+		c:            c,
+		br:           bufio.NewReader(&idleReader{c: c, timeout: node.readTimeout}),
+		bw:           bufio.NewWriter(c),
+		readTimeout:  node.readTimeout,
+		writeTimeout: node.writeTimeout,
+	}, nil
+}
+
+// evictStaleLocked closes pooled connections that have been idle for longer than aliveTime.
+func (node *redisNode) evictStaleLocked() {
+	now := time.Now()
+
+	for {
+		elem := node.conns.Back()
+		if elem == nil {
+			return
+		}
+
+		conn := elem.Value.(*redisConn)
+		if conn.t.Add(node.aliveTime).After(now) {
+			return
+		}
+
+		node.conns.Remove(elem)
+		conn.shutdown()
+	}
+}
+
+// healthy reports whether an idle pooled connection is still usable.
+func (conn *redisConn) healthy() bool {
+	if conn.br.Buffered() > 0 || conn.pending != 0 {
+		return false
+	}
+
+	return connCheck(conn.c) == nil
 }
 
 func (node *redisNode) releaseConn(conn *redisConn) {

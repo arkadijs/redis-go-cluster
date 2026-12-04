@@ -203,7 +203,13 @@ func (s *fakeShard) serve(ln net.Listener) {
 		s.mu.Unlock()
 
 		go func() {
-			defer conn.Close()
+			defer func() {
+				_ = conn.Close()
+
+				s.mu.Lock()
+				delete(s.conns, conn)
+				s.mu.Unlock()
+			}()
 
 			br := bufio.NewReader(conn)
 

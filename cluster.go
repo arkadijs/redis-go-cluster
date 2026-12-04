@@ -86,12 +86,17 @@ func NewCluster(options *Options) (*Cluster, error) {
 		}
 
 		err := cluster.update(node)
+
+		// the seed node is not part of the cluster's node set: do not leave its pooled connection behind
+		node.shutdown()
+
 		if err != nil {
 			continue
-		} else {
-			go cluster.handleUpdate()
-			return cluster, nil
 		}
+
+		go cluster.handleUpdate()
+
+		return cluster, nil
 	}
 
 	return nil, fmt.Errorf("NewCluster: no valid node in %v", options.StartNodes)
