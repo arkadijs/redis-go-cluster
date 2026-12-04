@@ -17,9 +17,11 @@ package redis
 
 import (
 	"bufio"
+	"bytes"
 	"container/list"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"sync"
@@ -314,56 +316,81 @@ func (conn *redisConn) writeCommand(cmd string, args []interface{}) error {
 	return err
 }
 
-// readLine read a single line terminated with CRLF.
+const (
+	// Limits that protect the client from corrupt or hostile replies. A desynchronized stream (or any
+	// non-Redis peer) can produce arbitrary "lengths"; trusting them used to crash the process with an
+	// unrecoverable out-of-memory error.
+	maxBulkLen    = 512 << 20 // Redis proto-max-bulk-len default
+	maxArrayLen   = 1 << 28
+	maxReplyDepth = 16
+	maxLineLen    = 1 << 20 // simple strings, errors, integers and length prefixes
+
+	// replies up to this size are read into one up-front allocation, larger ones grow with the data received
+	bulkDirectLimit = 1 << 20
+	arrayPrealloc   = 1024
+)
+
+var errInvalidResponse = errors.New("invalid response")
+
+// readLine reads a single CRLF-terminated line (without the terminator). Only used for lines that cannot
+// contain CRLF themselves; bulk strings are read by length.
 func (conn *redisConn) readLine() ([]byte, error) {
 	var line []byte
+
 	for {
-		p, err := conn.br.ReadBytes('\n')
-		if err != nil {
+		chunk, err := conn.br.ReadSlice('\n')
+		if err == nil {
+			line = append(line, chunk...)
+
+			break
+		}
+
+		if err != bufio.ErrBufferFull {
 			return nil, err
 		}
 
-		n := len(p) - 2
-		if n < 0 {
-			return nil, errors.New("invalid response")
-		}
-
-		// bulk string may contain '\n', such as CLUSTER NODES
-		if p[n] != '\r' {
-			if line != nil {
-				line = append(line, p[:]...)
-			} else {
-				line = p
-			}
-			continue
-		}
-
-		if line != nil {
-			return append(line, p[:n]...), nil
-		} else {
-			return p[:n], nil
+		line = append(line, chunk...)
+		if len(line) > maxLineLen {
+			return nil, errInvalidResponse
 		}
 	}
+
+	n := len(line) - 2
+	if n < 0 || line[n] != '\r' || len(line) > maxLineLen {
+		return nil, errInvalidResponse
+	}
+
+	return line[:n], nil
 }
 
-// parseLen parses bulk string and array length.
-func parseLen(p []byte) (int, error) {
+// parseLen parses a bulk string or array length: -1 (null) or 0..max.
+func parseLen(p []byte, max int) (int, error) {
 	if len(p) == 0 {
-		return -1, errors.New("invalid response")
+		return -1, errInvalidResponse
 	}
 
 	// null element.
-	if p[0] == '-' && len(p) == 2 && p[1] == '1' {
+	if len(p) == 2 && p[0] == '-' && p[1] == '1' {
 		return -1, nil
 	}
 
+	// 10 digits is enough for every legal length and cannot overflow int on 32 bits
+	if len(p) > 10 {
+		return -1, errInvalidResponse
+	}
+
 	var n int
+
 	for _, b := range p {
-		n *= 10
 		if b < '0' || b > '9' {
-			return -1, errors.New("invalid response")
+			return -1, errInvalidResponse
 		}
-		n += int(b - '0')
+
+		n = n*10 + int(b-'0')
+	}
+
+	if n > max {
+		return -1, errInvalidResponse
 	}
 
 	return n, nil
@@ -372,32 +399,44 @@ func parseLen(p []byte) (int, error) {
 // parseInt parses an integer reply.
 func parseInt(p []byte) (int64, error) {
 	if len(p) == 0 {
-		return 0, errors.New("invalid response")
+		return 0, errInvalidResponse
 	}
 
-	var negate bool
-	if p[0] == '-' {
-		negate = true
-		p = p[1:]
-		if len(p) == 0 {
-			return 0, errors.New("invalid response")
-		}
-	}
-
-	var n int64
-	for _, b := range p {
-		n *= 10
-		if b < '0' || b > '9' {
-			return 0, errors.New("invalid response")
-		}
-		n += int64(b - '0')
-	}
-
-	if negate {
-		n = -n
+	n, err := strconv.ParseInt(string(p), 10, 64)
+	if err != nil {
+		return 0, errInvalidResponse
 	}
 
 	return n, nil
+}
+
+// readBulk reads a bulk string payload of n bytes plus its CRLF terminator, binary-safe.
+func (conn *redisConn) readBulk(n int) ([]byte, error) {
+	var buf []byte
+
+	if n <= bulkDirectLimit {
+		buf = make([]byte, n+2)
+		if _, err := io.ReadFull(conn.br, buf); err != nil {
+			return nil, err
+		}
+	} else {
+		// do not trust the announced size with memory before the data has actually arrived
+		var b bytes.Buffer
+
+		b.Grow(bulkDirectLimit)
+
+		if _, err := io.CopyN(&b, conn.br, int64(n)+2); err != nil {
+			return nil, err
+		}
+
+		buf = b.Bytes()
+	}
+
+	if buf[n] != '\r' || buf[n+1] != '\n' {
+		return nil, errInvalidResponse
+	}
+
+	return buf[:n], nil
 }
 
 var (
@@ -410,12 +449,21 @@ type redisError string
 func (err redisError) Error() string { return string(err) }
 
 func (conn *redisConn) readReply() (interface{}, error) {
+	return conn.readReplyDepth(0)
+}
+
+func (conn *redisConn) readReplyDepth(depth int) (interface{}, error) {
+	if depth > maxReplyDepth {
+		return nil, errInvalidResponse
+	}
+
 	line, err := conn.readLine()
 	if err != nil {
 		return nil, err
 	}
+
 	if len(line) == 0 {
-		return nil, errors.New("invalid reponse")
+		return nil, errInvalidResponse
 	}
 
 	switch line[0] {
@@ -435,36 +483,32 @@ func (conn *redisConn) readReply() (interface{}, error) {
 	case ':':
 		return parseInt(line[1:])
 	case '$':
-		n, err := parseLen(line[1:])
-		if n < 0 || err != nil {
+		n, err := parseLen(line[1:], maxBulkLen)
+		if err != nil || n < 0 {
 			return nil, err
 		}
 
-		line, err = conn.readLine()
-		if err != nil {
-			return nil, err
-		}
-		if len(line) != n {
-			return nil, errors.New("invalid response")
-		}
-
-		return line, nil
+		return conn.readBulk(n)
 	case '*':
-		n, err := parseLen(line[1:])
-		if n < 0 || err != nil {
+		n, err := parseLen(line[1:], maxArrayLen)
+		if err != nil || n < 0 {
 			return nil, err
 		}
 
-		r := make([]interface{}, n)
-		for i := range r {
-			r[i], err = conn.readReply()
+		// grow with the elements actually received, not with the announced count
+		r := make([]interface{}, 0, min(n, arrayPrealloc))
+
+		for i := 0; i < n; i++ {
+			elem, err := conn.readReplyDepth(depth + 1)
 			if err != nil {
 				return nil, err
 			}
+
+			r = append(r, elem)
 		}
 
 		return r, nil
 	}
 
-	return nil, errors.New("invalid response")
+	return nil, errInvalidResponse
 }
