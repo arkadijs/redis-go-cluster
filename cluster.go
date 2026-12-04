@@ -15,6 +15,7 @@
 package redis
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -35,6 +36,14 @@ type Options struct {
 
 	KeepAlive int           // Maximum keep alive connecion in each node
 	AliveTime time.Duration // Keep alive timeout
+
+	// TLSConfig enables TLS (ElastiCache/MemoryDB "in-transit encryption"). The server name is taken from the
+	// node address unless TLSConfig.ServerName is set; set it when CLUSTER SLOTS announces IPs but the
+	// certificate carries the cluster's DNS name.
+	TLSConfig *tls.Config
+	// Username and Password are sent with AUTH when a connection is opened (Password alone for the default user).
+	Username string
+	Password string
 }
 
 const (
@@ -62,8 +71,15 @@ type Cluster struct {
 	keepAlive int
 	aliveTime time.Duration
 
-	updateTime time.Time
-	updateList chan updateMesg
+	tlsConfig *tls.Config
+	username  string
+	password  string
+
+	updateTime time.Time // last successful topology update
+	// refreshAttempt is the start of the last refresh attempt, successful or not; error-triggered refreshes are
+	// spaced from it so that a dead node cannot turn every failing command into a refresh
+	refreshAttempt time.Time
+	updateList     chan updateMesg
 
 	rwLock sync.RWMutex
 
@@ -89,6 +105,9 @@ func NewCluster(options *Options) (*Cluster, error) {
 		writeTimeout: options.WriteTimeout,
 		keepAlive:    options.KeepAlive,
 		aliveTime:    options.AliveTime,
+		tlsConfig:    options.TLSConfig,
+		username:     options.Username,
+		password:     options.Password,
 		updateList:   make(chan updateMesg, 1),
 		done:         make(chan struct{}),
 	}
@@ -110,6 +129,9 @@ func (cluster *Cluster) newNode(addr string) *redisNode {
 		writeTimeout: cluster.writeTimeout,
 		keepAlive:    cluster.keepAlive,
 		aliveTime:    cluster.aliveTime,
+		tlsConfig:    cluster.tlsConfig,
+		username:     cluster.username,
+		password:     cluster.password,
 	}
 }
 
@@ -552,6 +574,10 @@ func (cluster *Cluster) refresh(prefer *redisNode) error {
 	cluster.refreshMu.Lock()
 	defer cluster.refreshMu.Unlock()
 
+	cluster.rwLock.Lock()
+	cluster.refreshAttempt = time.Now()
+	cluster.rwLock.Unlock()
+
 	tried := map[string]bool{}
 
 	var lastErr error
@@ -625,7 +651,7 @@ func (cluster *Cluster) handleUpdate() {
 
 		// space refreshes out: whatever else is reported meanwhile is covered by this one
 		cluster.rwLock.RLock()
-		wait := minUpdateInterval - time.Since(cluster.updateTime)
+		wait := minUpdateInterval - time.Since(cluster.refreshAttempt)
 		cluster.rwLock.RUnlock()
 
 		if wait > 0 {

@@ -2,6 +2,7 @@ package redis
 
 import (
 	"bufio"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"strconv"
@@ -25,6 +26,11 @@ type fakeCluster struct {
 	slotsFormat func(host string, port int) string
 	// rawSlots, when set, is returned verbatim for CLUSTER SLOTS.
 	rawSlots string
+	// tlsConfig, when set, makes the nodes speak TLS.
+	tlsConfig *tls.Config
+	// username/password, when password is set, require AUTH before any other command.
+	username string
+	password string
 }
 
 type fakeShard struct {
@@ -43,7 +49,10 @@ type fakeShard struct {
 	accepted int
 }
 
-type fakeConnState struct{ asking bool }
+type fakeConnState struct {
+	asking bool
+	authed bool
+}
 
 func newFakeCluster(t *testing.T, nodes int) *fakeCluster {
 	t.Helper()
@@ -164,8 +173,13 @@ func (s *fakeShard) start() {
 		s.fc.t.Fatal(err)
 	}
 
-	s.ln = ln
 	s.addr = ln.Addr().String()
+
+	if s.fc.tlsConfig != nil {
+		ln = tls.NewListener(ln, s.fc.tlsConfig)
+	}
+
+	s.ln = ln
 	s.conns = map[net.Conn]*fakeConnState{}
 
 	go s.serve(ln)
@@ -266,6 +280,38 @@ func (s *fakeShard) handle(args []string, st *fakeConnState) string {
 		if reply, ok := override(cmd, args); ok {
 			return reply
 		}
+	}
+
+	s.fc.mu.Lock()
+	username, password := s.fc.username, s.fc.password
+	s.fc.mu.Unlock()
+
+	if cmd == "AUTH" {
+		user, pass := "default", ""
+
+		switch len(args) {
+		case 2:
+			pass = args[1]
+		case 3:
+			user, pass = args[1], args[2]
+		}
+
+		wantUser := username
+		if wantUser == "" {
+			wantUser = "default"
+		}
+
+		if password == "" || user != wantUser || pass != password {
+			return "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+		}
+
+		st.authed = true
+
+		return "+OK\r\n"
+	}
+
+	if password != "" && !st.authed {
+		return "-NOAUTH Authentication required.\r\n"
 	}
 
 	switch cmd {
@@ -406,4 +452,10 @@ func mustCluster(t *testing.T, opts *Options) *Cluster {
 	t.Cleanup(c.Close)
 
 	return c
+}
+
+func (fc *fakeCluster) setPassword(user, password string) {
+	fc.mu.Lock()
+	fc.username, fc.password = user, password
+	fc.mu.Unlock()
 }

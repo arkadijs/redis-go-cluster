@@ -123,12 +123,41 @@ redis-go-cluster is available under the [Apache License, Version 2.0](http://www
 ## Fork notes (arkadijs/redis-go-cluster)
 
 Fork of [chasex/redis-go-cluster](https://github.com/chasex/redis-go-cluster) (at `222d818`), published under its own
-module path `github.com/arkadijs/redis-go-cluster` (import it directly, no `replace` needed).
+module path `github.com/arkadijs/redis-go-cluster` (import it directly, no `replace` needed). Targets Redis and
+Valkey in cluster mode (checked against the RESP2 / `CLUSTER SLOTS` behaviour of Redis 7 and Valkey 8/9, including
+ElastiCache: node entries with a metadata element, NULL / `?` / hostname endpoints, TLS, AUTH).
 
-- Added `go.mod`.
-- **Fix: `ReadTimeout` was never applied.** `receive()` called `SetWriteDeadline` for the reply read, so a node that stopped
-  answering blocked the caller and its pooled connection forever. Reads now go through `idleReader`, which arms the read
-  deadline before every socket read (an idle timeout: a large reply that keeps flowing is not cut off). A timed-out
-  connection is dropped, not returned to the pool.
-- All tests run against an in-memory fake Redis (`fakeredis_test.go`); no Redis server is needed. The timeout tests
-  (`node_timeout_test.go`) use the same fake server with misbehaving handlers.
+Fixes over upstream:
+
+- **`ReadTimeout` works.** `receive()` called `SetWriteDeadline` for the reply read, so a node that stopped answering
+  blocked the caller and its pooled connection forever. Reads now arm an idle deadline before every socket read (a
+  large reply that keeps flowing is not cut off); a timed-out connection is dropped.
+- **Reply parser.** Bulk strings are read by length (a value containing CRLF used to fail with "invalid response");
+  announced lengths are validated and memory is allocated as data arrives (`*1099511627776` used to kill the process
+  with an unrecoverable out-of-memory error); nesting depth and line length are bounded.
+- **Connection pool.** Idle connections evicted by `AliveTime` are closed (they leaked); a pooled connection the server
+  closed is detected with a non-blocking socket read (unix) and replaced instead of failing the next command with EOF;
+  most recently used connection first; the seed node's connection no longer leaks.
+- **Redirects and topology.** MOVED/ASK chains are followed (limit 5, loops end); unknown redirect targets are learned by
+  a refresh; a node that cannot be connected to is retried on another node only if the command was never sent (a
+  single node fails fast; a nil dereference when closing during an outage is gone); connection/IO errors and READONLY
+  request a topology refresh (spaced at most once per second); refreshes fall back from known nodes to the start nodes
+  (a DNS name that follows a replaced master); `Close` is idempotent and stops the update goroutine.
+- **`CLUSTER SLOTS`.** NULL, `?` and empty endpoints use the address that was asked, the metadata element is accepted,
+  IPv6 works; overlapping, negative, out-of-range (`end=65535` used to loop forever) or incomplete ranges are rejected;
+  a node without cluster mode gives a clear error.
+- **Multi-key commands and batches.** `MGET`/`MSET`/`MSETNX` (any case) and batches follow redirects (they returned MOVED
+  and never refreshed the topology); a short `MGET` reply is an error, not a panic; a batch checks send errors (an
+  unsupported argument used to leave a half-written command that was flushed anyway).
+- All integer widths and `float32` are accepted as arguments and keys (the key is hashed as sent). The library no
+  longer changes the global `log` flags.
+
+New options: `TLSConfig`, `Username`, `Password` (AUTH when a connection is opened). Set `TLSConfig.ServerName` if
+`CLUSTER SLOTS` announces IPs but the certificate has the cluster's DNS name.
+
+Behaviour to know: a command that failed after it may have been sent (read timeout, reset) is **not** retried; an error
+reply from the server (`-OOM`, `-WRONGTYPE`, `-READONLY`, ...) is returned as a *reply*, not as an error, so use the
+conversion helpers (`String`, `Int`, `Values`, ...) or check the type; `CLUSTER SLOTS` must cover all 16384 slots.
+
+Tests run against in-memory fakes (`fakeredis_test.go`, `fakecluster_test.go`: slot ownership, MOVED/ASK/READONLY,
+node outages, TLS, AUTH); no Redis server is needed. `go test -race ./...`.

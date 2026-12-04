@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"container/list"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -82,6 +83,10 @@ type redisNode struct {
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 
+	tlsConfig *tls.Config
+	username  string
+	password  string
+
 	mutex sync.Mutex
 
 	updateTime time.Time
@@ -125,19 +130,73 @@ func (node *redisNode) getConn() (*redisConn, error) {
 	return node.dial()
 }
 
+// authError is a failed AUTH: not a connectivity problem, so it must not be reported (or retried) as one.
+type authError struct{ msg string }
+
+func (e *authError) Error() string { return "AUTH failed: " + e.msg }
+
 func (node *redisNode) dial() (*redisConn, error) {
-	c, err := net.DialTimeout("tcp", node.address, node.connTimeout)
+	dialer := &net.Dialer{Timeout: node.connTimeout}
+
+	var (
+		c   net.Conn
+		err error
+	)
+
+	if node.tlsConfig != nil {
+		// the dialer's timeout covers the TLS handshake too
+		c, err = tls.DialWithDialer(dialer, "tcp", node.address, node.tlsConfig.Clone())
+	} else {
+		c, err = dialer.Dial("tcp", node.address)
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
-	return &redisConn{
+	conn := &redisConn{
 		c:            c,
 		br:           bufio.NewReader(&idleReader{c: c, timeout: node.readTimeout}),
 		bw:           bufio.NewWriter(c),
 		readTimeout:  node.readTimeout,
 		writeTimeout: node.writeTimeout,
-	}, nil
+	}
+
+	if node.password != "" {
+		if err = conn.authenticate(node.username, node.password); err != nil {
+			conn.shutdown()
+
+			return nil, err
+		}
+	}
+
+	return conn, nil
+}
+
+func (conn *redisConn) authenticate(username, password string) error {
+	args := []interface{}{password}
+	if username != "" {
+		args = []interface{}{username, password}
+	}
+
+	if err := conn.send("AUTH", args...); err != nil {
+		return err
+	}
+
+	if err := conn.flush(); err != nil {
+		return err
+	}
+
+	reply, err := conn.receive()
+	if err != nil {
+		return err
+	}
+
+	if e, ok := reply.(redisError); ok {
+		return &authError{msg: string(e)}
+	}
+
+	return nil
 }
 
 // evictStaleLocked closes pooled connections that have been idle for longer than aliveTime.
@@ -251,6 +310,11 @@ func (conn *redisConn) receive() (interface{}, error) {
 func (node *redisNode) do(cmd string, args ...interface{}) (interface{}, error) {
 	conn, err := node.getConn()
 	if err != nil {
+		var authErr *authError
+		if errors.As(err, &authErr) {
+			return nil, err
+		}
+
 		return redisError("ECONNTIMEOUT"), nil
 	}
 

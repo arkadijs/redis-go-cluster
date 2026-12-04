@@ -2,6 +2,7 @@ package redis
 
 import (
 	"fmt"
+	"net"
 	"runtime"
 	"strings"
 	"sync"
@@ -598,5 +599,178 @@ func TestScalarArgumentTypes(t *testing.T) {
 		if _, ok := fc.shards[0].value("5"); !ok {
 			t.Fatalf("key of type %T was not stored as \"5\"", k)
 		}
+	}
+}
+
+// A demoted master answers writes with READONLY: that must refresh the topology, but a flood of such errors
+// must not flood the cluster with CLUSTER SLOTS.
+func TestReadonlyRefreshesTopologyAtABoundedRate(t *testing.T) {
+	fc := newFakeCluster(t, 1)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+	shard := fc.shards[0]
+	before := shard.count("CLUSTER")
+
+	shard.setReadonly(true)
+
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		reply, err := cluster.Do("SET", "k", "v")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if e, ok := reply.(redisError); !ok || !strings.HasPrefix(string(e), "READONLY") {
+			t.Fatalf("expected the READONLY reply, got %v", reply)
+		}
+	}
+
+	time.Sleep(1500 * time.Millisecond)
+
+	refreshes := shard.count("CLUSTER") - before
+	if refreshes < 1 {
+		t.Fatal("READONLY must trigger a topology refresh")
+	}
+
+	if refreshes > 3 {
+		t.Fatalf("topology refreshes are not rate limited: %d", refreshes)
+	}
+}
+
+func TestWriteTimeoutWhenServerStopsReading(t *testing.T) {
+	node := startFakeNode(t, func(_ net.Conn, _ []string) { time.Sleep(10 * time.Second) })
+	opts := testOptions(node.addr())
+	opts.WriteTimeout = 300 * time.Millisecond
+	opts.ReadTimeout = 300 * time.Millisecond
+	cluster := mustCluster(t, opts)
+
+	// the first command makes the server stop reading, the big second one cannot be written
+	go func() { _, _ = cluster.Do("GET", "a") }()
+
+	time.Sleep(100 * time.Millisecond)
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := cluster.Do("SET", "b", strings.Repeat("x", 128<<20))
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected a write timeout")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("write did not time out")
+	}
+}
+
+func TestConnectTimeoutToUnresponsiveNode(t *testing.T) {
+	// 192.0.2.0/24 is reserved for documentation: packets go nowhere (or fail at once on sandboxed networks)
+	opts := testOptions("192.0.2.1:6379")
+	opts.ConnTimeout = 300 * time.Millisecond
+
+	start := time.Now()
+
+	if _, err := NewCluster(opts); err == nil {
+		t.Fatal("expected an error")
+	}
+
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("connect timeout not honoured: %v", d)
+	}
+}
+
+func TestLargeValuesRoundTrip(t *testing.T) {
+	fc := newFakeCluster(t, 1)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+
+	opts := testOptions(fc.addrs()...)
+	opts.ReadTimeout, opts.WriteTimeout = 5*time.Second, 5*time.Second
+	cluster = mustCluster(t, opts)
+
+	for _, size := range []int{0, 1, bulkDirectLimit - 1, bulkDirectLimit, bulkDirectLimit + 1, 5 << 20} {
+		v := strings.Repeat("\xff\r\n", size/3+1)[:size]
+
+		if _, err := cluster.Do("SET", "big", v); err != nil {
+			t.Fatalf("size %d: %v", size, err)
+		}
+
+		got, err := String(cluster.Do("GET", "big"))
+		if err != nil || got != v {
+			t.Fatalf("size %d: round trip failed (%v, got %d bytes)", size, err, len(got))
+		}
+	}
+}
+
+// Everything at once, under -race: commands from many goroutines while nodes die and come back and slots move.
+func TestConcurrentUseWithTopologyChurn(t *testing.T) {
+	fc := newFakeCluster(t, 3)
+	opts := testOptions(fc.addrs()...)
+	opts.KeepAlive = 4
+	cluster := mustCluster(t, opts)
+
+	stop := make(chan struct{})
+
+	var wg sync.WaitGroup
+
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+
+		go func(g int) {
+			defer wg.Done()
+
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+
+				k := fmt.Sprintf("key-%d-%d", g, i%50)
+
+				switch i % 4 {
+				case 0:
+					_, _ = cluster.Do("SET", k, "v")
+				case 1:
+					_, _ = cluster.Do("GET", k)
+				case 2:
+					_, _ = cluster.Do("MGET", k, "other", "{t}a")
+				default:
+					b := cluster.NewBatch()
+					_ = b.Put("SET", k, "v")
+					_ = b.Put("GET", k)
+					_, _ = cluster.RunBatch(b)
+				}
+			}
+		}(g)
+	}
+
+	for round := 0; round < 4; round++ {
+		time.Sleep(60 * time.Millisecond)
+		fc.shards[1].stop()
+		fc.moveAll(1, 0)
+		time.Sleep(60 * time.Millisecond)
+		fc.shards[1].start()
+		fc.moveAll(0, 1)
+		fc.shards[2].dropConns()
+	}
+
+	close(stop)
+	wg.Wait()
+
+	// settled: the client must work again after the churn
+	var err error
+
+	for i := 0; i < 30; i++ {
+		if _, err = cluster.Do("SET", fc.keyOn(1), "v"); err == nil {
+			break
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if err != nil {
+		t.Fatalf("not usable after topology churn: %v", err)
 	}
 }
