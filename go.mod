@@ -1,3 +1,3 @@
-module github.com/chasex/redis-go-cluster
+module github.com/arkadijs/redis-go-cluster
 
 go 1.13

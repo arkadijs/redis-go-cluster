@@ -15,12 +15,11 @@
 package redis
 
 import (
-    "time"
     "testing"
 )
 
 func TestRedisConn(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
     conn, err := node.getConn()
     if err != nil {
 	t.Errorf("getConn error: %s\n", err.Error())
@@ -71,7 +70,7 @@ func TestRedisConn(t *testing.T) {
 }
 
 func TestRedisDo(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     _, err := node.do("FLUSHALL")
 
@@ -149,7 +148,7 @@ func TestRedisDo(t *testing.T) {
 }
 
 func TestRedisPipeline(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
     conn, err := node.getConn()
     if err != nil {
 	t.Errorf("getConn error: %s\n", err.Error())
@@ -216,16 +215,5 @@ func TestRedisPipeline(t *testing.T) {
     value, err := Int(conn.receive())
     if value != 141 {
 	t.Errorf("unexpected error: %v\n", reply)
-    }
-}
-
-func newRedisNode() *redisNode {
-    return &redisNode{
-	address: "127.0.0.1:6379",
-	keepAlive: 3,
-	aliveTime: 60 * time.Second,
-	connTimeout: 50 * time.Millisecond,
-	readTimeout: 50 * time.Millisecond,
-	writeTimeout: 50 * time.Millisecond,
     }
 }

@@ -17,19 +17,19 @@ to its high efficiency and low lantency.
 * Lua script
 
 ## Documentation
-[API Reference](https://godoc.org/github.com/chasex/redis-go-cluster)
+[API Reference](https://godoc.org/github.com/arkadijs/redis-go-cluster)
 
 ## Installation
 Install redis-go-cluster with go tool:
 ```
-    go get github.com/chasex/redis-go-cluster
+    go get github.com/arkadijs/redis-go-cluster
 ```
     
 ## Usage
 To use redis cluster, you need import the package and create a new cluster client
 with an options:
 ```go
-import "github.com/chasex/redis-go-cluster"
+import "github.com/arkadijs/redis-go-cluster"
 
 cluster, err := redis.NewCluster(
     &redis.Options{
@@ -122,10 +122,13 @@ redis-go-cluster is available under the [Apache License, Version 2.0](http://www
 
 ## Fork notes (arkadijs/redis-go-cluster)
 
-- Added `go.mod` (module path unchanged, so it works as `replace github.com/chasex/redis-go-cluster => github.com/arkadijs/redis-go-cluster <version>`).
+Fork of [chasex/redis-go-cluster](https://github.com/chasex/redis-go-cluster) (at `222d818`), published under its own
+module path `github.com/arkadijs/redis-go-cluster` (import it directly, no `replace` needed).
+
+- Added `go.mod`.
 - **Fix: `ReadTimeout` was never applied.** `receive()` called `SetWriteDeadline` for the reply read, so a node that stopped
   answering blocked the caller and its pooled connection forever. Reads now go through `idleReader`, which arms the read
   deadline before every socket read (an idle timeout: a large reply that keeps flowing is not cut off). A timed-out
   connection is dropped, not returned to the pool.
-- New tests (`node_timeout_test.go`) run against a fake RESP server; the original `node_test.go`/`reply_test.go` need a
-  live Redis on `127.0.0.1:6379`. Run the new ones with `go test -run TestDo`.
+- All tests run against an in-memory fake Redis (`fakeredis_test.go`); no Redis server is needed. The timeout tests
+  (`node_timeout_test.go`) use the same fake server with misbehaving handlers.

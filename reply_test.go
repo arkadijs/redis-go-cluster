@@ -20,7 +20,7 @@ import (
 )
 
 func TestRedisInt(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
     _, err := node.do("SET", "count", 10)
     if err != nil {
 	t.Errorf("SET error: %s\n", err.Error())
@@ -54,7 +54,7 @@ func TestRedisInt(t *testing.T) {
 }
 
 func TestRedisInt64(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     count, err := Int64(node.do("LPUSH", "mylist", 10))
     if err != nil {
@@ -90,7 +90,7 @@ func TestRedisInt64(t *testing.T) {
 }
 
 func TestRedisFloat64(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     _, err := node.do("SET", "pi", 3.14)
     if err != nil {
@@ -107,7 +107,7 @@ func TestRedisFloat64(t *testing.T) {
 }
 
 func TestRedisString(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     _, err := node.do("SET", "hello", "hello world")
     if err != nil {
@@ -124,7 +124,7 @@ func TestRedisString(t *testing.T) {
 }
 
 func TestRedisBytes(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     _, err := node.do("SET", "mykey1", "hello world")
     if err != nil {
@@ -141,7 +141,7 @@ func TestRedisBytes(t *testing.T) {
 }
 
 func TestRedisBool(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     _, err := node.do("SET", "mykey2", "true")
     if err != nil {
@@ -171,7 +171,7 @@ func TestRedisBool(t *testing.T) {
 }
 
 func TestRedisInts(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     _, err := node.do("MSET", "key1", 0, "key2", 1, "key3", 2)
     if err != nil {
@@ -187,7 +187,7 @@ func TestRedisInts(t *testing.T) {
 }
 
 func TestRedisStrings(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     _, err := node.do("LPUSH", "mylist2", "aaa")
     if err != nil {
@@ -212,7 +212,7 @@ func TestRedisStrings(t *testing.T) {
 }
 
 func TestRedisStringMap(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     _, err := node.do("HMSET", "hashkey1", "name", "joel", "age", "26", "gender", "male")
     if err != nil {
@@ -235,7 +235,7 @@ func TestRedisStringMap(t *testing.T) {
 }
 
 func TestRedisScan(t *testing.T) {
-    node := newRedisNode()
+    node := newRedisNode(t)
 
     kv := []string{"key1", "hello", "key2", "-1024", "key3", "false", "key4", "-3.14"}
     ikv := make([]interface{}, len(kv))
