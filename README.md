@@ -132,6 +132,10 @@ Fixes over upstream:
 - **`ReadTimeout` works.** `receive()` called `SetWriteDeadline` for the reply read, so a node that stopped answering
   blocked the caller and its pooled connection forever. Reads now arm an idle deadline before every socket read (a
   large reply that keeps flowing is not cut off); a timed-out connection is dropped.
+- **Blocking commands keep working with the read timeout.** `BLPOP`, `BRPOP`, `BZPOPMIN`, `BZPOPMAX`, `BRPOPLPUSH` and `BLMOVE`
+  (long polls) may stay silent for as long as their own timeout argument: the reply deadline for them is that timeout plus
+  `ReadTimeout` (a timeout of 0 means no deadline), and the allowance ends when the connection returns to the pool.
+  Without this the working read timeout would cut every long poll after `ReadTimeout`.
 - **Reply parser.** Bulk strings are read by length (a value containing CRLF used to fail with "invalid response");
   announced lengths are validated and memory is allocated as data arrives (`*1099511627776` used to kill the process
   with an unrecoverable out-of-memory error); nesting depth and line length are bounded.

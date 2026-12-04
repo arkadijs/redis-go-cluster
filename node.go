@@ -35,6 +35,7 @@ type redisConn struct {
 
 	br *bufio.Reader
 	bw *bufio.Writer
+	ir *idleReader
 
 	readTimeout  time.Duration
 	writeTimeout time.Duration
@@ -60,16 +61,41 @@ type redisConn struct {
 type idleReader struct {
 	c       net.Conn
 	timeout time.Duration
+
+	// A blocking command (BLPOP, BZPOPMIN, ...) is legitimately silent for as long as its own timeout argument:
+	// the reply deadline is then that time plus the normal timeout. A zero timeout argument blocks forever,
+	// which means no deadline. Reset when the connection returns to the pool.
+	blockFor time.Duration
+	forever  bool
 }
 
 func (r *idleReader) Read(p []byte) (int, error) {
-	if r.timeout > 0 {
-		if err := r.c.SetReadDeadline(time.Now().Add(r.timeout)); err != nil {
+	switch {
+	case r.forever || r.timeout <= 0:
+		// also clears a deadline left over from an earlier read
+		if err := r.c.SetReadDeadline(time.Time{}); err != nil {
+			return 0, err
+		}
+	default:
+		if err := r.c.SetReadDeadline(time.Now().Add(r.timeout + r.blockFor)); err != nil {
 			return 0, err
 		}
 	}
 
 	return r.c.Read(p)
+}
+
+// allowBlocking extends the reply deadline for a command that blocks on the server.
+func (r *idleReader) allowBlocking(d time.Duration, forever bool) {
+	if forever {
+		r.forever = true
+	} else if d > r.blockFor {
+		r.blockFor = d
+	}
+}
+
+func (r *idleReader) resetBlocking() {
+	r.blockFor, r.forever = 0, false
 }
 
 type redisNode struct {
@@ -154,9 +180,12 @@ func (node *redisNode) dial() (*redisConn, error) {
 		return nil, err
 	}
 
+	ir := &idleReader{c: c, timeout: node.readTimeout}
+
 	conn := &redisConn{
 		c:            c,
-		br:           bufio.NewReader(&idleReader{c: c, timeout: node.readTimeout}),
+		br:           bufio.NewReader(ir),
+		ir:           ir,
 		bw:           bufio.NewWriter(c),
 		readTimeout:  node.readTimeout,
 		writeTimeout: node.writeTimeout,
@@ -243,6 +272,10 @@ func (node *redisNode) releaseConn(conn *redisConn) {
 		return
 	}
 
+	if conn.ir != nil {
+		conn.ir.resetBlocking()
+	}
+
 	conn.t = time.Now()
 	node.conns.PushFront(conn)
 }
@@ -271,6 +304,10 @@ func (node *redisNode) shutdown() {
 
 func (conn *redisConn) send(cmd string, args ...interface{}) error {
 	conn.pending += 1
+
+	if d, forever, ok := blockingTimeout(cmd, args); ok && conn.ir != nil {
+		conn.ir.allowBlocking(d, forever)
+	}
 
 	if conn.writeTimeout > 0 {
 		conn.c.SetWriteDeadline(time.Now().Add(conn.writeTimeout))
