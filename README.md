@@ -119,3 +119,13 @@ If you have any question, please email me wuxibin2012@gmail.com.
 
 ## License
 redis-go-cluster is available under the [Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0.html).
+
+## Fork notes (arkadijs/redis-go-cluster)
+
+- Added `go.mod` (module path unchanged, so it works as `replace github.com/chasex/redis-go-cluster => github.com/arkadijs/redis-go-cluster <version>`).
+- **Fix: `ReadTimeout` was never applied.** `receive()` called `SetWriteDeadline` for the reply read, so a node that stopped
+  answering blocked the caller and its pooled connection forever. Reads now go through `idleReader`, which arms the read
+  deadline before every socket read (an idle timeout: a large reply that keeps flowing is not cut off). A timed-out
+  connection is dropped, not returned to the pool.
+- New tests (`node_timeout_test.go`) run against a fake RESP server; the original `node_test.go`/`reply_test.go` need a
+  live Redis on `127.0.0.1:6379`. Run the new ones with `go test -run TestDo`.

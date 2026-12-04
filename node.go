@@ -46,6 +46,29 @@ type redisConn struct {
     numScratch [40]byte
 }
 
+// idleReader arms the read deadline of the connection before every Read, so a
+// reply that stops arriving fails with a timeout after `timeout` of silence
+// instead of blocking forever. A large reply that keeps flowing is not
+// interrupted: every successful read starts a new window.
+//
+// Before this, receive() called SetWriteDeadline, which made Options.ReadTimeout
+// a no-op: a node that stopped answering blocked the caller (and its pooled
+// connection) indefinitely.
+type idleReader struct {
+    c	    net.Conn
+    timeout time.Duration
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+    if r.timeout > 0 {
+	if err := r.c.SetReadDeadline(time.Now().Add(r.timeout)); err != nil {
+	    return 0, err
+	}
+    }
+
+    return r.c.Read(p)
+}
+
 type redisNode struct {
     address	    string
 
@@ -97,7 +120,7 @@ func (node *redisNode) getConn() (*redisConn, error) {
 
 	conn := &redisConn{
 	    c: c,
-	    br: bufio.NewReader(c),
+	    br: bufio.NewReader(&idleReader{c: c, timeout: node.readTimeout}),
 	    bw: bufio.NewWriter(c),
 	    readTimeout: node.readTimeout,
 	    writeTimeout: node.writeTimeout,
@@ -181,10 +204,8 @@ func (conn *redisConn) flush() error {
 }
 
 func (conn *redisConn) receive() (interface{}, error) {
-    if conn.readTimeout > 0 {
-	conn.c.SetWriteDeadline(time.Now().Add(conn.readTimeout))
-    }
-
+    // The read timeout is enforced by idleReader (see getConn), which arms the
+    // read deadline before every socket read.
     if conn.pending <= 0 {
 	return nil, errors.New("no more pending reply")
     }
