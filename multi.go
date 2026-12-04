@@ -79,7 +79,7 @@ func (cluster *Cluster) multiSet(cmd string, args ...interface{}) (interface{}, 
 	cluster.rwLock.RUnlock()
 
 	for i := range tasks {
-		go handleSetTask(tasks[i])
+		go cluster.handleSetTask(tasks[i])
 	}
 
 	for i := range tasks {
@@ -141,7 +141,7 @@ func (cluster *Cluster) multiGet(cmd string, args ...interface{}) (interface{}, 
 	cluster.rwLock.RUnlock()
 
 	for i := range tasks {
-		go handleGetTask(tasks[i])
+		go cluster.handleGetTask(tasks[i])
 	}
 
 	for i := range tasks {
@@ -154,10 +154,6 @@ func (cluster *Cluster) multiGet(cmd string, args ...interface{}) (interface{}, 
 			return nil, index[i].err
 		}
 
-		if len(index[i].replies) < 0 {
-			panic("unreachable")
-		}
-
 		reply[i] = index[i].replies[0]
 		index[i].replies = index[i].replies[1:]
 	}
@@ -165,12 +161,18 @@ func (cluster *Cluster) multiGet(cmd string, args ...interface{}) (interface{}, 
 	return reply, nil
 }
 
-func handleSetTask(task *multiTask) {
-	task.reply, task.err = task.node.do(task.cmd, task.args...)
+// The sub-commands go through doKeyed, so MOVED/ASK redirects, an unreachable node and topology refreshes are
+// handled like for a plain command.
+func (cluster *Cluster) handleSetTask(task *multiTask) {
+	task.reply, task.err = cluster.doKeyed(task.cmd, task.args...)
 	task.done <- 1
 }
 
-func handleGetTask(task *multiTask) {
-	task.replies, task.err = Values(task.node.do(task.cmd, task.args...))
+func (cluster *Cluster) handleGetTask(task *multiTask) {
+	task.replies, task.err = Values(cluster.doKeyed(task.cmd, task.args...))
+	if task.err == nil && len(task.replies) != len(task.args) {
+		task.err = fmt.Errorf("multiGet: node %s returned %d values for %d keys", task.node.address, len(task.replies), len(task.args))
+	}
+
 	task.done <- 1
 }

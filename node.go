@@ -319,7 +319,11 @@ func (conn *redisConn) writeFloat64(n float64) error {
 	return conn.writeBytes(strconv.AppendFloat(conn.numScratch[:0], n, 'g', -1, 64))
 }
 
-// Args must be int64, float64, string, []byte, other types are not supported for safe reason.
+func (conn *redisConn) writeUint64(n uint64) error {
+	return conn.writeBytes(strconv.AppendUint(conn.numScratch[:0], n, 10))
+}
+
+// Args must be integers, floats, string or []byte, other types are not supported for safe reason.
 func (conn *redisConn) writeCommand(cmd string, args []interface{}) error {
 	conn.writeLen('*', len(args)+1)
 	err := conn.writeString(cmd)
@@ -328,11 +332,30 @@ func (conn *redisConn) writeCommand(cmd string, args []interface{}) error {
 		if err != nil {
 			break
 		}
+
 		switch arg := arg.(type) {
 		case int:
 			err = conn.writeInt64(int64(arg))
+		case int8:
+			err = conn.writeInt64(int64(arg))
+		case int16:
+			err = conn.writeInt64(int64(arg))
+		case int32:
+			err = conn.writeInt64(int64(arg))
 		case int64:
 			err = conn.writeInt64(arg)
+		case uint:
+			err = conn.writeUint64(uint64(arg))
+		case uint8:
+			err = conn.writeUint64(uint64(arg))
+		case uint16:
+			err = conn.writeUint64(uint64(arg))
+		case uint32:
+			err = conn.writeUint64(uint64(arg))
+		case uint64:
+			err = conn.writeUint64(arg)
+		case float32:
+			err = conn.writeBytes(strconv.AppendFloat(conn.numScratch[:0], float64(arg), 'g', -1, 32))
 		case float64:
 			err = conn.writeFloat64(arg)
 		case string:

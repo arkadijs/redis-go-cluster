@@ -16,6 +16,7 @@ package redis
 
 import (
 	"fmt"
+	"strings"
 )
 
 // Batch pack multiple commands, which should be supported by Do method.
@@ -28,6 +29,7 @@ type Batch struct {
 type nodeBatch struct {
 	node *redisNode
 	cmds []nodeCommand
+	next int // index of the next reply to hand out
 
 	err  error
 	done chan int
@@ -55,7 +57,7 @@ func (batch *Batch) Put(cmd string, args ...interface{}) error {
 		return fmt.Errorf("Put: no key found in args")
 	}
 
-	if cmd == "MGET" || cmd == "MSET" || cmd == "MSETNX" {
+	if c := strings.ToUpper(cmd); c == "MGET" || c == "MSET" || c == "MSETNX" {
 		return fmt.Errorf("Put: %s not supported", cmd)
 	}
 
@@ -89,6 +91,7 @@ func (batch *Batch) Put(cmd string, args ...interface{}) error {
 
 // RunBatch execute commands in batch simutaneously. If multiple commands are
 // directed to the same node, they will be merged and sent at once using pipeling.
+// A command answered with MOVED or ASK (the topology changed) is run again on its own, following the redirect.
 func (cluster *Cluster) RunBatch(bat *Batch) ([]interface{}, error) {
 	for i := range bat.batches {
 		go doBatch(&bat.batches[i])
@@ -99,35 +102,58 @@ func (cluster *Cluster) RunBatch(bat *Batch) ([]interface{}, error) {
 	}
 
 	var replies []interface{}
+
 	for _, i := range bat.index {
-		if bat.batches[i].err != nil {
-			return nil, bat.batches[i].err
+		nb := &bat.batches[i]
+		if nb.err != nil {
+			return nil, nb.err
 		}
 
-		replies = append(replies, bat.batches[i].cmds[0].reply)
-		bat.batches[i].cmds = bat.batches[i].cmds[1:]
+		nc := nb.cmds[nb.next]
+		nb.next++
+
+		reply := nc.reply
+
+		switch checkReply(reply) {
+		case kRespMove, kRespAsk, kRespConnTimeout:
+			cluster.inform(nb.node)
+
+			var err error
+			if reply, err = cluster.doKeyed(nc.cmd, nc.args...); err != nil {
+				return nil, err
+			}
+		}
+
+		replies = append(replies, reply)
 	}
 
 	return replies, nil
 }
 
 func doBatch(batch *nodeBatch) {
+	defer func() { batch.done <- 1 }()
+
 	conn, err := batch.node.getConn()
 	if err != nil {
 		batch.err = err
-		batch.done <- 1
+
 		return
 	}
 
 	for i := range batch.cmds {
-		conn.send(batch.cmds[i].cmd, batch.cmds[i].args...)
+		if err = conn.send(batch.cmds[i].cmd, batch.cmds[i].args...); err != nil {
+			// an unsupported argument leaves a half-written command in the buffer: never flush that
+			batch.err = err
+			conn.shutdown()
+
+			return
+		}
 	}
 
-	err = conn.flush()
-	if err != nil {
+	if err = conn.flush(); err != nil {
 		batch.err = err
 		conn.shutdown()
-		batch.done <- 1
+
 		return
 	}
 
@@ -136,7 +162,7 @@ func doBatch(batch *nodeBatch) {
 		if err != nil {
 			batch.err = err
 			conn.shutdown()
-			batch.done <- 1
+
 			return
 		}
 
@@ -144,5 +170,4 @@ func doBatch(batch *nodeBatch) {
 	}
 
 	batch.node.releaseConn(conn)
-	batch.done <- 1
 }

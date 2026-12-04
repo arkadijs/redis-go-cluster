@@ -696,12 +696,32 @@ func (cluster *Cluster) getNodeByKey(arg interface{}) (*redisNode, error) {
 	return node, nil
 }
 
+// key renders an argument used as a key exactly as writeCommand sends it, so the slot is computed from the
+// text the server sees.
 func key(arg interface{}) (string, error) {
 	switch arg := arg.(type) {
 	case int:
-		return strconv.Itoa(arg), nil
+		return strconv.FormatInt(int64(arg), 10), nil
+	case int8:
+		return strconv.FormatInt(int64(arg), 10), nil
+	case int16:
+		return strconv.FormatInt(int64(arg), 10), nil
+	case int32:
+		return strconv.FormatInt(int64(arg), 10), nil
 	case int64:
-		return strconv.Itoa(int(arg)), nil
+		return strconv.FormatInt(arg, 10), nil
+	case uint:
+		return strconv.FormatUint(uint64(arg), 10), nil
+	case uint8:
+		return strconv.FormatUint(uint64(arg), 10), nil
+	case uint16:
+		return strconv.FormatUint(uint64(arg), 10), nil
+	case uint32:
+		return strconv.FormatUint(uint64(arg), 10), nil
+	case uint64:
+		return strconv.FormatUint(arg, 10), nil
+	case float32:
+		return strconv.FormatFloat(float64(arg), 'g', -1, 32), nil
 	case float64:
 		return strconv.FormatFloat(arg, 'g', -1, 64), nil
 	case string:

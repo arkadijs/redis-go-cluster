@@ -393,3 +393,210 @@ func TestHashSlotVectors(t *testing.T) {
 		}
 	}
 }
+
+func TestLowercaseMultiKeyCommandsAreAggregated(t *testing.T) {
+	fc := newFakeCluster(t, 2)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+	k0, k1 := fc.keyOn(0), fc.keyOn(1)
+
+	if _, err := cluster.Do("mset", k0, "a", k1, "b"); err != nil {
+		t.Fatal(err)
+	}
+
+	vals, err := Strings(cluster.Do("mget", k0, k1))
+	if err != nil || len(vals) != 2 || vals[0] != "a" || vals[1] != "b" {
+		t.Fatalf("lowercase mget/mset must be aggregated across nodes: %v, %v", vals, err)
+	}
+}
+
+func TestMultiGetFollowsMovedAndKeepsOrder(t *testing.T) {
+	fc := newFakeCluster(t, 2)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+	k0, k1 := fc.keyOn(0), fc.keyOn(1)
+
+	if _, err := cluster.Do("MSET", k0, "a", k1, "b"); err != nil {
+		t.Fatal(err)
+	}
+
+	// shard 0's slots move to shard 1 (with data), the client does not know yet
+	fc.shards[1].mu.Lock()
+	fc.shards[1].kv[k0] = "a"
+	fc.shards[1].mu.Unlock()
+	fc.moveAll(0, 1)
+
+	vals, err := Strings(cluster.Do("MGET", k1, k0, k1))
+	if err != nil || len(vals) != 3 || vals[0] != "b" || vals[1] != "a" || vals[2] != "b" {
+		t.Fatalf("MGET after a topology change: %v, %v", vals, err)
+	}
+}
+
+func TestMultiSetFollowsMoved(t *testing.T) {
+	fc := newFakeCluster(t, 2)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+	k0, k1 := fc.keyOn(0), fc.keyOn(1)
+
+	fc.moveAll(0, 1)
+
+	if _, err := cluster.Do("MSET", k0, "a", k1, "b"); err != nil {
+		t.Fatalf("MSET after a topology change: %v", err)
+	}
+
+	for _, k := range []string{k0, k1} {
+		if _, ok := fc.shards[1].value(k); !ok {
+			t.Errorf("%s was not written to the new owner", k)
+		}
+	}
+}
+
+// A node answering with fewer elements than keys asked used to index out of range (panic).
+func TestMultiGetShortReplyIsAnErrorNotAPanic(t *testing.T) {
+	fc := newFakeCluster(t, 1)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+
+	fc.shards[0].setOverride(func(cmd string, _ []string) (string, bool) {
+		if cmd == "MGET" {
+			return "*1\r\n" + bulk("only-one"), true
+		}
+
+		return "", false
+	})
+
+	if _, err := cluster.Do("MGET", "{x}a", "{x}b", "{x}c"); err == nil {
+		t.Fatal("expected an error for a short MGET reply")
+	}
+}
+
+func TestBatchOrderAcrossNodes(t *testing.T) {
+	fc := newFakeCluster(t, 2)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+	k0, k1 := fc.keyOn(0), fc.keyOn(1)
+
+	batch := cluster.NewBatch()
+	for _, c := range [][]interface{}{{"SET", k0, "a"}, {"SET", k1, "b"}, {"GET", k0}, {"GET", k1}, {"GET", k0}} {
+		if err := batch.Put(c[0].(string), c[1:]...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	replies, err := cluster.RunBatch(batch)
+	if err != nil || len(replies) != 5 {
+		t.Fatalf("%v %v", replies, err)
+	}
+
+	if string(replies[2].([]byte)) != "a" || string(replies[3].([]byte)) != "b" || string(replies[4].([]byte)) != "a" {
+		t.Fatalf("replies out of order: %v", replies)
+	}
+}
+
+func TestBatchRepeatedCommandsOnSameNodeArePipelined(t *testing.T) {
+	fc := newFakeCluster(t, 1)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+
+	batch := cluster.NewBatch()
+	for i := 0; i < 10; i++ {
+		_ = batch.Put("SET", "k", fmt.Sprint(i))
+	}
+
+	before := fc.shards[0].acceptedConns()
+
+	if _, err := cluster.RunBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+
+	if fc.shards[0].acceptedConns()-before > 1 {
+		t.Fatal("a batch for one node must use one connection")
+	}
+}
+
+func TestBatchFollowsMoved(t *testing.T) {
+	fc := newFakeCluster(t, 2)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+	k0 := fc.keyOn(0)
+
+	fc.moveAll(0, 1)
+
+	batch := cluster.NewBatch()
+	_ = batch.Put("SET", k0, "a")
+	_ = batch.Put("GET", k0)
+
+	replies, err := cluster.RunBatch(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e, ok := replies[0].(redisError); ok {
+		t.Fatalf("a MOVED reply leaked into the batch result: %v", e)
+	}
+
+	if got, _ := Bytes(replies[1], nil); string(got) != "a" {
+		t.Fatalf("GET after redirected SET returned %q", got)
+	}
+}
+
+// An unsupported argument type used to be ignored in a batch, sending a corrupt command stream.
+func TestBatchBadArgumentFailsCleanly(t *testing.T) {
+	fc := newFakeCluster(t, 1)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+
+	batch := cluster.NewBatch()
+	_ = batch.Put("SET", "k", "v")
+	_ = batch.Put("SET", "k2", struct{}{})
+
+	if _, err := cluster.RunBatch(batch); err == nil {
+		t.Fatal("expected an error for an unsupported argument type")
+	}
+
+	// the connection must not be poisoned for the next command
+	if got, err := String(cluster.Do("SET", "k3", "v")); err != nil || got != "OK" {
+		t.Fatalf("after a failed batch: %q, %v", got, err)
+	}
+}
+
+func TestUnsupportedArgumentDoesNotPoisonTheConnection(t *testing.T) {
+	fc := newFakeCluster(t, 1)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+
+	if _, err := cluster.Do("SET", "k", struct{}{}); err == nil {
+		t.Fatal("expected an error")
+	}
+
+	if got, err := String(cluster.Do("SET", "k", "v")); err != nil || got != "OK" {
+		t.Fatalf("%q, %v", got, err)
+	}
+}
+
+func TestScalarArgumentTypes(t *testing.T) {
+	fc := newFakeCluster(t, 1)
+	cluster := mustCluster(t, testOptions(fc.addrs()...))
+
+	for i, v := range []interface{}{int8(-8), int16(16), int32(-32), int64(64), uint(7), uint8(8), uint16(16), uint32(32),
+		uint64(1<<63 + 5), float32(1.5), float64(2.25), "s", []byte("b")} {
+		key := fmt.Sprintf("k%d", i)
+
+		if _, err := cluster.Do("SET", key, v); err != nil {
+			t.Fatalf("SET %T: %v", v, err)
+		}
+
+		// the same key given as a number must hash like the text that was sent
+		got, _ := fc.shards[0].value(key)
+
+		want := fmt.Sprint(v)
+		if b, ok := v.([]byte); ok {
+			want = string(b)
+		}
+
+		if got != want {
+			t.Errorf("%T %v was sent as %q", v, v, got)
+		}
+	}
+
+	for _, k := range []interface{}{int8(5), uint16(5), int32(5), uint64(5), uint(5)} {
+		if _, err := cluster.Do("SET", k, "x"); err != nil {
+			t.Fatalf("key of type %T: %v", k, err)
+		}
+
+		if _, ok := fc.shards[0].value("5"); !ok {
+			t.Fatalf("key of type %T was not stored as \"5\"", k)
+		}
+	}
+}
